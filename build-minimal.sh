@@ -1,7 +1,7 @@
 #!/bin/bash
 # build-minimal.sh —— 从零一键自搭最小版
 # 版本号：sb-update 靠它判断仓库有没有新版
-VERSION="1.1.2"
+VERSION="1.1.3"
 # 目标：只保移动 + 电信稳定，不泄露真实 IP，DNS / WebRTC 不泄露，分流统一，Wi-Fi 通话能用
 # base 最基本两个（先确保 VPS 出口）：VMess-WS 2052（Argo → VPS直连）、VLESS-Reality（电信直连 → VPS直连）
 # 住宅 IP 是后续加的：填了住宅信息才加 VMess-resi 2053（Argo → 住宅），不填就只有上面两个 VPS 直连节点
@@ -610,7 +610,37 @@ for PORT in "$PORT_VM" "$PORT_RESI" "$PORT_UK"; do
     log "cloudflared $PORT 重起后：$(pgrep -f "cloudflared tunnel --url http://localhost:$PORT" >/dev/null && echo 运行中 || echo 仍没起来)"
   fi
 done
-# 3.5 订阅托管没在跑就重起（http 服务 + 订阅隧道）
+# 4. 更新 cloudflared（有新版才更新；放前面，后面的步骤会用新域名重生成链接）
+CF_CUR=$("$CF_BIN" version 2>/dev/null | grep -oP '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+CF_LATEST=$(curl -Ls https://github.com/cloudflare/cloudflared/releases/latest 2>/dev/null | grep -oP 'tag/\K[0-9.]+' | head -n 1)
+if [[ -n "$CF_LATEST" && -n "$CF_CUR" && "$CF_LATEST" != "$CF_CUR" ]]; then
+  log "cloudflared 有新版：$CF_CUR -> $CF_LATEST，开始更新"
+  cp "$CF_BIN" "$CF_BIN.bak.$CF_CUR"
+  if curl -L -o "$CF_BIN.new" --retry 2 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CPU" 2>/dev/null; then
+    chmod +x "$CF_BIN.new"
+    pkill -f "cloudflared tunnel --url" 2>/dev/null || true; sleep 2
+    mv "$CF_BIN.new" "$CF_BIN"
+    nohup "$CF_BIN" tunnel --url "http://localhost:$PORT_VM" --edge-ip-version auto --no-autoupdate --protocol http2 > "$SB_DIR/argo.log" 2>&1 &
+    nohup "$CF_BIN" tunnel --url "http://localhost:$PORT_RESI" --edge-ip-version auto --no-autoupdate --protocol http2 > "$SB_DIR/argo-resi.log" 2>&1 &
+    if [[ -n "$PORT_UK" && "$PORT_UK" != "null" ]]; then
+      nohup "$CF_BIN" tunnel --url "http://localhost:$PORT_UK" --edge-ip-version auto --no-autoupdate --protocol http2 > "$SB_DIR/argo-uk.log" 2>&1 &
+    fi
+    # 订阅隧道也被 pkill 杀掉了，一起重拉（不然订阅地址打不开）
+    nohup "$CF_BIN" tunnel --url "http://localhost:8000" --edge-ip-version auto --no-autoupdate --protocol http2 > "$SB_DIR/argo-sub.log" 2>&1 &
+    sleep 15
+    SUB_NEW=$(grep -a trycloudflare.com "$SB_DIR/argo-sub.log" 2>/dev/null | awk 'NR==2{print}' | awk -F// '{print $2}' | awk '{print $1}')
+    if [[ -n "$SUB_NEW" ]]; then
+      SUB_NAME_M=$(python3 -c "import json; print(json.load(open('$SB_DIR/meta.json')).get('sub_name') or 'sub')" 2>/dev/null || echo sub)
+      echo "https://$SUB_NEW/$SUB_NAME_M.b64" > "$SB_DIR/sub-url.txt"
+    fi
+    log "cloudflared 已更新到 $CF_LATEST，隧道已重起，域名变了会在下一步重生成链接"
+  else
+    log "cloudflared 下载失败，这次不更新"
+  fi
+else
+  log "cloudflared 已是最新（$CF_CUR）或取不到新版，不更新"
+fi
+# 5. 订阅托管没在跑就重起（http 服务 + 订阅隧道）
 if ! pgrep -f "http.server 8000" >/dev/null 2>&1; then
   nohup python3 -m http.server 8000 --directory "$SB_DIR" > "$SB_DIR/sub-http.log" 2>&1 &
   echo "$(date '+%F %T') http 服务重起" >> "$LOG"
@@ -625,7 +655,7 @@ if ! pgrep -f "cloudflared tunnel --url http://localhost:8000" >/dev/null 2>&1; 
     echo "$(date '+%F %T') 订阅隧道重起，新域名：$SUB_NEW" >> "$LOG"
   fi
 fi
-# 4. Argo 域名变了就重生成链接（只换 host/sni，UUID、端口、前置域名都不变；英国节点也一起处理）
+# 6. Argo 域名变了就重生成链接（只换 host/sni，UUID、端口、前置域名都不变；英国节点也一起处理）
 sleep 2
 ARGO_NEW=$(grep -a trycloudflare.com "$SB_DIR/argo.log" 2>/dev/null | awk 'NR==2{print}' | awk -F// '{print $2}' | awk '{print $1}')
 ARGO_RESI_NEW=$(grep -a trycloudflare.com "$SB_DIR/argo-resi.log" 2>/dev/null | awk 'NR==2{print}' | awk -F// '{print $2}' | awk '{print $1}')
@@ -697,7 +727,7 @@ if [[ "$NEED_REGEN" == "1" ]]; then
 else
   log "Argo 域名没变，不用重生成链接"
 fi
-# 4.5 推送订阅到 GitHub Gist（内容变了才推；没配 token/gist id 就跳过）
+# 7. 推送订阅到 GitHub Gist（内容变了才推；没配 token/gist id 就跳过）
 GIST_TOKEN_F="/etc/s-box/gist-token"
 GIST_ID_F="/etc/s-box/gist-id"
 GIST_HASH_F="/etc/s-box/sub.b64.sha256"
@@ -722,7 +752,7 @@ if [[ -f "$GIST_TOKEN_F" && -f "$GIST_ID_F" && -f "$SB_DIR/sub.b64" ]]; then
 else
   log "Gist 未配置（缺 token 或 gist id），跳过推送"
 fi
-# 5. 更新 sing-box（有新版才更新，校验失败就回滚）
+# 8. 更新 sing-box（有新版才更新，校验失败就回滚）
 SB_CUR=$("$SB_BIN" version 2>/dev/null | head -n 1 | grep -oP '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
 SB_LATEST=$(curl -Ls https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | grep -oP 'tag/v\K[0-9.]+' | head -n 1)
 if [[ -n "$SB_LATEST" && -n "$SB_CUR" && "$SB_LATEST" != "$SB_CUR" ]]; then
@@ -747,30 +777,7 @@ if [[ -n "$SB_LATEST" && -n "$SB_CUR" && "$SB_LATEST" != "$SB_CUR" ]]; then
 else
   log "sing-box 已是最新（$SB_CUR）或取不到新版，不更新"
 fi
-# 6. 更新 cloudflared（有新版才更新，更新后重起隧道）
-CF_CUR=$("$CF_BIN" version 2>/dev/null | grep -oP '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
-CF_LATEST=$(curl -Ls https://github.com/cloudflare/cloudflared/releases/latest 2>/dev/null | grep -oP 'tag/\K[0-9.]+' | head -n 1)
-if [[ -n "$CF_LATEST" && -n "$CF_CUR" && "$CF_LATEST" != "$CF_CUR" ]]; then
-  log "cloudflared 有新版：$CF_CUR -> $CF_LATEST，开始更新"
-  cp "$CF_BIN" "$CF_BIN.bak.$CF_CUR"
-  if curl -L -o "$CF_BIN.new" --retry 2 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CPU" 2>/dev/null; then
-    chmod +x "$CF_BIN.new"
-    pkill -f "cloudflared tunnel --url" 2>/dev/null || true; sleep 2
-    mv "$CF_BIN.new" "$CF_BIN"
-    nohup "$CF_BIN" tunnel --url "http://localhost:$PORT_VM" --edge-ip-version auto --no-autoupdate --protocol http2 > "$SB_DIR/argo.log" 2>&1 &
-    nohup "$CF_BIN" tunnel --url "http://localhost:$PORT_RESI" --edge-ip-version auto --no-autoupdate --protocol http2 > "$SB_DIR/argo-resi.log" 2>&1 &
-    if [[ -n "$PORT_UK" && "$PORT_UK" != "null" ]]; then
-      nohup "$CF_BIN" tunnel --url "http://localhost:$PORT_UK" --edge-ip-version auto --no-autoupdate --protocol http2 > "$SB_DIR/argo-uk.log" 2>&1 &
-    fi
-    sleep 15
-    log "cloudflared 已更新到 $CF_LATEST，隧道已重起，域名可能变了，下次维护会重生成链接"
-  else
-    log "cloudflared 下载失败，这次不更新"
-  fi
-else
-  log "cloudflared 已是最新（$CF_CUR）或取不到新版，不更新"
-fi
-# 7. BBR 检查，重启后确认还在
+# 9. BBR 检查，重启后确认还在
 if sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -q bbr; then
   CUR_BBR=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
   if [[ "$CUR_BBR" != "bbr" ]]; then
