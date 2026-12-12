@@ -1,7 +1,7 @@
 #!/bin/bash
 # build-minimal.sh —— 从零一键自搭最小版
 # 版本号：sb-update 靠它判断仓库有没有新版
-VERSION="1.1.3"
+VERSION="1.1.4"
 # 目标：只保移动 + 电信稳定，不泄露真实 IP，DNS / WebRTC 不泄露，分流统一，Wi-Fi 通话能用
 # base 最基本两个（先确保 VPS 出口）：VMess-WS 2052（Argo → VPS直连）、VLESS-Reality（电信直连 → VPS直连）
 # 住宅 IP 是后续加的：填了住宅信息才加 VMess-resi 2053（Argo → 住宅），不填就只有上面两个 VPS 直连节点
@@ -560,7 +560,7 @@ echo "后续加住宅已装好：以后在 VPS 上打 add-resi，按提示填住
 cat > /usr/local/bin/sb-maintain <<'EOF_MAINTAIN'
 #!/bin/bash
 # sb-maintain：自动维护 - 健康检查 + 版本更新 + Argo 域名变化重生成链接 + 备份
-# 不打印密码，不改住宅 IP，不改端口，只做：备份、重启挂掉的服务、更新 sing-box/cloudflared、重生成链接
+# 不打印密码，不改住宅 IP，不改端口，只做：备份、重启挂掉的服务、更新 sing-box（cloudflared 默认不自动更新，升级会换 Argo 域名）、重生成链接
 SB_DIR="/etc/s-box"
 SB_BIN="$SB_DIR/sing-box"
 SB_JSON="$SB_DIR/sb.json"
@@ -610,10 +610,11 @@ for PORT in "$PORT_VM" "$PORT_RESI" "$PORT_UK"; do
     log "cloudflared $PORT 重起后：$(pgrep -f "cloudflared tunnel --url http://localhost:$PORT" >/dev/null && echo 运行中 || echo 仍没起来)"
   fi
 done
-# 4. 更新 cloudflared（有新版才更新；放前面，后面的步骤会用新域名重生成链接）
+# 4. 更新 cloudflared（自动更新默认关闭：升级会重启隧道换域名；要更新把 CF_AUTO_UPDATE 改成 1 再跑 sb-maintain）
+CF_AUTO_UPDATE=0
 CF_CUR=$("$CF_BIN" version 2>/dev/null | grep -oP '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
 CF_LATEST=$(curl -Ls https://github.com/cloudflare/cloudflared/releases/latest 2>/dev/null | grep -oP 'tag/\K[0-9.]+' | head -n 1)
-if [[ -n "$CF_LATEST" && -n "$CF_CUR" && "$CF_LATEST" != "$CF_CUR" ]]; then
+if [[ "$CF_AUTO_UPDATE" == "1" && -n "$CF_LATEST" && -n "$CF_CUR" && "$CF_LATEST" != "$CF_CUR" ]]; then
   log "cloudflared 有新版：$CF_CUR -> $CF_LATEST，开始更新"
   cp "$CF_BIN" "$CF_BIN.bak.$CF_CUR"
   if curl -L -o "$CF_BIN.new" --retry 2 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CPU" 2>/dev/null; then
@@ -638,7 +639,7 @@ if [[ -n "$CF_LATEST" && -n "$CF_CUR" && "$CF_LATEST" != "$CF_CUR" ]]; then
     log "cloudflared 下载失败，这次不更新"
   fi
 else
-  log "cloudflared 已是最新（$CF_CUR）或取不到新版，不更新"
+  log "cloudflared 不自动更新（当前 $CF_CUR，自动更新已关闭）"
 fi
 # 5. 订阅托管没在跑就重起（http 服务 + 订阅隧道）
 if ! pgrep -f "http.server 8000" >/dev/null 2>&1; then
@@ -1113,7 +1114,7 @@ echo "3. Wi-Fi 通话：小火箭加 UDP 500/4500 直连规则，路由器设 ud
 echo "4. 防泄露自测：ipleak.net、dnsleaktest.com、browserleaks.com，应只见住宅 / WARP IP，不见家里 IP"
 if [[ -n "${RESI_IP:-}" ]]; then echo "5. 住宅节点：vm-resi（Argo → 住宅）"; else echo "5. 住宅以后加：在 VPS 上打 add-resi，按提示填住宅 IP/端口/账号/密码，就能加 vm-resi 节点"; fi
 echo "6. 换住宅 IP：以后在 VPS 上打 resi，按提示填 IP/端口/账号/密码"
-echo "7. 自动维护：每天 03:00 自动检查 sing-box/cloudflared 更新、健康、备份，Argo 换域名自动重生成链接，日志在 /var/log/sb-maintain.log，手动跑打 sb-maintain；已配 Gist（/etc/s-box/gist-token + gist-id）时订阅内容变了会自动推到 Gist"
+echo "7. 自动维护：每天 03:00 自动检查 sing-box 更新、健康、备份（cloudflared 默认不自动更新，升级会换 Argo 域名），Argo 换域名自动重生成链接，日志在 /var/log/sb-maintain.log，手动跑打 sb-maintain；已配 Gist（/etc/s-box/gist-token + gist-id）时订阅内容变了会自动推到 Gist"
 echo "8. 订阅：$SB_DIR/$SUB_NAME.b64，订阅链接见 $SB_DIR/sub-url.txt，Argo 换域名自动重生成订阅"
 echo "9. BBR：已开，重启后自动维护会检查；CDN 优选：手动跑 cdn-test 挑最快 IP，跑 cdn-change 换 IP，自动重生成链接和订阅，客户端更新订阅就行；Acme：填了域名才发证，自动续期后重载 sing-box"
 echo "注意：Argo 是临时隧道，VPS 重启会换域名，链接要重新生成（跑一遍 resi 菜单外的节点链接在 $SB_DIR/nodes.txt，重启后要重新取域名）"
